@@ -1,0 +1,8 @@
+# keep line endings sane across machines
+* text=auto eol=lf
+
+# Windows launcher needs CRLF
+*.bat text eol=crlf
+
+# vendored minified bundle: don't normalize or diff it
+vendor/three.min.js -text -diff linguist-vendored

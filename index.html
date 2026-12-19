@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CARDFIRE — 3D Arena</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<canvas id="view"></canvas>
+
+<!-- ============ CROSSHAIR + HUD ============ -->
+<div id="hud" class="hidden">
+  <div id="crosshair"><span class="ch ch-t"></span><span class="ch ch-b"></span><span class="ch ch-l"></span><span class="ch ch-r"></span><i id="hitmarker"></i></div>
+
+  <div id="topbar">
+    <div id="scoreboard"></div>
+    <div id="roundlabel">ROUND 1</div>
+  </div>
+
+  <div id="killfeed"></div>
+
+  <div id="bottomleft">
+    <div class="barwrap">
+      <div class="barlabel">HP</div>
+      <div class="bar"><div id="hpfill" class="fill hp"></div><span id="hptext">100</span></div>
+    </div>
+    <div class="barwrap" id="shieldwrap">
+      <div class="barlabel">SH</div>
+      <div class="bar"><div id="shfill" class="fill sh"></div><span id="shtext">0</span></div>
+    </div>
+    <div class="barwrap" id="guardwrap">
+      <div class="barlabel">SHLD</div>
+      <div class="bar"><div id="gdfill" class="fill gd"></div><span id="gdtext">READY</span></div>
+    </div>
+    <div id="statuslist"></div>
+    <div id="perklist"></div>
+  </div>
+
+  <div id="bottomright">
+    <div id="abilities"></div>
+    <div id="ammo"><span id="ammoclip">12</span><small>/<span id="ammomag">12</span></small></div>
+    <div id="reloadbar" class="hidden"><div id="reloadfill"></div></div>
+    <div id="weaponname">PULSE RIFLE</div>
+  </div>
+
+  <div id="blindflash"></div>
+  <div id="lockhint" class="hidden">CLICK TO AIM</div>
+  <div id="dmgflash"></div>
+  <div id="centermsg"></div>
+</div>
+
+<!-- ============ MAIN MENU ============ -->
+<div id="menu" class="screen">
+  <div class="menu-inner">
+    <h1 class="logo">CARD<span>FIRE</span></h1>
+    <p class="tag">Win a round. Draft a card. Become unfair.</p>
+
+    <div class="cfg">
+      <div class="cfg-block">
+        <h3>Mode</h3>
+        <div class="opts" id="opt-mode">
+          <button data-v="1v1" class="opt sel"><b>1 v 1</b><small>Duel</small></button>
+          <button data-v="2v2" class="opt"><b>2 v 2</b><small>Teams</small></button>
+          <button data-v="ffa3" class="opt"><b>1v1v1</b><small>Free-for-all</small></button>
+          <button data-v="ffa4" class="opt"><b>1v1v1v1</b><small>Chaos</small></button>
+        </div>
+      </div>
+
+      <div class="cfg-block">
+        <h3>Rounds <small class="hint">(first to win)</small></h3>
+        <div class="opts" id="opt-rounds">
+          <button data-v="3" class="opt"><b>3</b><small>Quick</small></button>
+          <button data-v="5" class="opt sel"><b>5</b><small>Standard</small></button>
+          <button data-v="7" class="opt"><b>7</b><small>Long</small></button>
+          <button data-v="11" class="opt"><b>11</b><small>Marathon</small></button>
+        </div>
+      </div>
+
+      <div class="cfg-block">
+        <h3>Map</h3>
+        <div class="opts maps" id="opt-map"></div>
+      </div>
+
+      <div class="cfg-block">
+        <h3>Bot skill</h3>
+        <div class="opts" id="opt-diff">
+          <button data-v="0" class="opt"><b>Rookie</b><small>Forgiving</small></button>
+          <button data-v="1" class="opt sel"><b>Veteran</b><small>Fair fight</small></button>
+          <button data-v="2" class="opt"><b>Elite</b><small>Punishing</small></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="playrow">
+      <button id="playbtn">PLAY SOLO</button>
+      <button id="onlinebtn" class="alt">PLAY WITH FRIENDS</button>
+    </div>
+    <div class="controls">
+      <span><kbd>WASD</kbd> move</span><span><kbd>Space</kbd> jump</span><span><kbd>Shift</kbd> sprint</span>
+      <span><kbd>LMB</kbd> shoot</span><span><kbd>RMB</kbd> guard</span><span><kbd>R</kbd> reload</span>
+      <span><kbd>Q</kbd><kbd>E</kbd><kbd>F</kbd> abilities</span><span><kbd>Esc</kbd> pause</span>
+    </div>
+  </div>
+</div>
+
+<!-- ============ ONLINE LOBBY ============ -->
+<div id="lobby" class="screen hidden">
+  <div class="menu-inner">
+    <h1 class="logo" style="font-size:clamp(30px,5vw,52px)">PLAY <span>WITH FRIENDS</span></h1>
+
+    <div id="lobby-connect">
+      <p class="tag" id="lobby-how">Host a game and share the code, or type a friend's code to join.</p>
+      <div class="joinrow">
+        <label>Your name<input id="pname" maxlength="12" placeholder="PLAYER"></label>
+        <label id="serverwrap" class="hidden">Server address<input id="pserver" placeholder="192.168.1.20:8080"></label>
+      </div>
+      <div class="joinrow">
+        <button id="hostbtn">HOST A GAME</button>
+        <span class="or">or</span>
+        <label>Game code<input id="pcode" maxlength="4" placeholder="ABCD" autocomplete="off"></label>
+        <button id="joinbtn" class="alt">JOIN</button>
+      </div>
+      <p id="lobby-err" class="err hidden"></p>
+      <p class="fineprint" id="lobby-fine"></p>
+    </div>
+
+    <div id="lobby-room" class="hidden">
+      <div id="roomcode">CODE <b>----</b></div>
+      <p class="tag" id="roomhint">Share that code with your friends.</p>
+      <div class="lobby-grid">
+        <div class="cfg-block">
+          <h3>Players <small class="hint" id="playercount"></small></h3>
+          <div id="playerlist"></div>
+          <div id="teampreview"></div>
+        </div>
+        <div class="cfg-block">
+          <h3>Match <small class="hint" id="settingsowner"></small></h3>
+          <div id="lobby-settings"></div>
+        </div>
+      </div>
+      <div id="lobbylog"></div>
+      <div class="endbtns">
+        <button id="startbtn">START MATCH</button>
+        <button id="leavebtn" class="ghost">LEAVE</button>
+      </div>
+    </div>
+
+    <div class="endbtns" id="lobbyback">
+      <button id="lobbymenubtn" class="ghost">BACK TO MENU</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ CARD DRAFT ============ -->
+<div id="draft" class="screen hidden">
+  <div class="draft-inner">
+    <h2 id="draft-title">ROUND WON</h2>
+    <p id="draft-sub">Choose one upgrade</p>
+    <div id="cardrow"></div>
+    <div id="draft-foot">Opponents are drafting too…</div>
+  </div>
+</div>
+
+<!-- ============ MATCH END ============ -->
+<div id="endscreen" class="screen hidden">
+  <div class="menu-inner">
+    <h1 id="endtitle">VICTORY</h1>
+    <div id="endscore"></div>
+    <div id="endperks"></div>
+    <div class="endbtns">
+      <button id="againbtn">REMATCH</button>
+      <button id="menubtn" class="ghost">MAIN MENU</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ PAUSE ============ -->
+<div id="pause" class="screen hidden">
+  <div class="menu-inner narrow">
+    <h2>PAUSED</h2>
+    <p class="tag" id="pausehint">Click to resume</p>
+    <div class="endbtns">
+      <button id="resumebtn">RESUME</button>
+      <button id="quitbtn" class="ghost">QUIT MATCH</button>
+    </div>
+  </div>
+</div>
+
+<div id="loading" class="screen hidden"><div class="spinner"></div></div>
+
+<script src="vendor/three.min.js"></script>
+<script src="js/util.js"></script>
+<script src="js/status.js"></script>
+<script src="js/cards.js"></script>
+<script src="js/maps.js"></script>
+<script src="js/weapons.js"></script>
+<script src="js/fighter.js"></script>
+<script src="js/ai.js"></script>
+<script src="js/net.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>

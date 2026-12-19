@@ -1,0 +1,18 @@
+# dependencies (the game vendors Three.js on purpose — vendor/ stays tracked)
+node_modules/
+
+# logs and local junk
+*.log
+npm-debug.log*
+.env
+.env.local
+
+# editors
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
