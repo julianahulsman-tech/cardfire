@@ -121,6 +121,7 @@ function buildNamePlate(color) {
   const cvs = document.createElement('canvas');
   cvs.width = 256; cvs.height = 64;
   const tex = new THREE.CanvasTexture(cvs);
+  tex.encoding = THREE.sRGBEncoding;
   const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
   spr.scale.set(2.4, .6, 1);
   spr.renderOrder = 999;

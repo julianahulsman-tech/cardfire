@@ -15,7 +15,7 @@ kbd{background:#1d2234;border:1px solid var(--line);border-bottom-width:2px;bord
 
 /* ---------- screens ---------- */
 .screen{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
-  background:radial-gradient(ellipse at 50% 30%,#141a2b 0%,#07080d 70%);z-index:50;overflow:auto}
+  background:radial-gradient(ellipse at 50% 30%,rgba(20,26,43,.55) 0%,rgba(7,8,13,.86) 75%);z-index:50;overflow:auto}
 .screen::before{content:"";position:absolute;inset:0;pointer-events:none;
   background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}
 .menu-inner{position:relative;width:min(1000px,94vw);padding:28px 10px;text-align:center}
@@ -177,6 +177,21 @@ button#onlinebtn:hover{transform:translateY(-2px);filter:brightness(1.07)}
   background:linear-gradient(180deg,#6ee4ff,#1fb4e0);transition:.14s}
 .joinrow button.alt{background:linear-gradient(180deg,#ffd978,#f0a93a);color:#0c1420}
 .joinrow button:hover{transform:translateY(-2px);filter:brightness(1.07)}
+.quickbox{margin:18px auto 6px;padding:16px;max-width:520px;border:1px solid var(--line);border-radius:12px;
+  background:rgba(22,27,43,.55)}
+.quickbox .lopts{justify-content:center;margin-bottom:12px}
+#quickbtn{font-family:inherit;font-weight:800;letter-spacing:.14em;cursor:pointer;border:none;border-radius:10px;
+  padding:15px 38px;font-size:17px;color:#0c1420;background:linear-gradient(180deg,#ffd978,#f0a93a);
+  box-shadow:0 10px 30px -10px rgba(255,201,77,.75);transition:.14s}
+#quickbtn:hover{transform:translateY(-2px);filter:brightness(1.07)}
+.quickbox .fineprint{margin:10px 0 0;min-height:15px;color:var(--dim)}
+#invitebtn{font-family:inherit;font-weight:700;letter-spacing:.12em;cursor:pointer;border-radius:9px;
+  padding:11px 20px;font-size:13px;background:rgba(69,215,255,.12);color:#bfeaff;border:1px solid var(--acc)}
+#invitebtn:hover{background:rgba(69,215,255,.22)}
+#invitebox{margin:10px 0 0}
+#invitebox .fineprint{margin-top:7px;color:var(--dim);user-select:text;word-break:break-all}
+#count{font-size:22px;font-weight:700;letter-spacing:.08em;color:var(--gold);margin:6px 0}
+#netstat{font-size:11px;letter-spacing:.12em;text-shadow:0 1px 2px #000}
 .or{color:var(--dim);font-size:13px;padding-bottom:14px}
 .err{color:var(--acc2);font-size:14px;margin-top:6px;letter-spacing:.04em}
 .fineprint{color:#5d6681;font-size:12px;margin-top:14px;letter-spacing:.03em}

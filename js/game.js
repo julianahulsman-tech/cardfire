@@ -12,6 +12,9 @@ class Game {
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.outputEncoding = THREE.sRGBEncoding;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.1;
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(78, 1, 0.08, 600);
@@ -23,9 +26,11 @@ class Game {
     /* lights reused across maps */
     this.sun = new THREE.DirectionalLight(0xffffff, 1.05);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(1024, 1024);
+    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.bias = -0.0004;
+    this.sun.shadow.normalBias = 0.03;
     const sc = this.sun.shadow.camera;
-    sc.left = -60; sc.right = 60; sc.top = 60; sc.bottom = -60; sc.near = 1; sc.far = 220;
+    sc.left = -55; sc.right = 55; sc.top = 55; sc.bottom = -55; sc.near = 1; sc.far = 240;
     this.scene.add(this.sun, this.sun.target);
     this.hemi = new THREE.HemisphereLight(0xffffff, 0x303848, .85);
     this.scene.add(this.hemi);
@@ -111,6 +116,7 @@ class Game {
   }
 
   readInput() {
+    if (this.paused) return this.idleInput();     // online, the match runs on behind the pause menu
     const k = this.keys;
     const inp = {
       fwd: k.KeyW || k.ArrowUp ? 1 : 0,
@@ -166,9 +172,13 @@ class Game {
   }
 
   loadMap(id) {
-    // clear old arena
+    // clear old arena (textures are shared across maps, so only geometry + materials go)
+    const seen = new Set();
     this.arena.traverse(o => {
-      if (o.geometry && o.geometry.dispose && o !== this.arena) o.geometry.dispose();
+      if (o === this.arena) return;
+      if (o.geometry && o.geometry.dispose) o.geometry.dispose();
+      const mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+      for (const mt of mats) if (mt && mt.dispose && !seen.has(mt)) { seen.add(mt); mt.dispose(); }
     });
     this.scene.remove(this.arena);
     this.arena = new THREE.Group();
@@ -178,15 +188,83 @@ class Game {
     const m = MAP_BY_ID[id] || MAPS[0];
     this.map = m;
     const b = new MapBuilder(this.arena, this.colliders);
-    m.build(b);
+    m.build(b);                 // solids: these define collision
+    if (m.decorate) m.decorate(b);   // decor: never collides
 
     this.scene.background = new THREE.Color(m.sky);
     this.scene.fog = new THREE.Fog(m.fog[0], m.fog[1], m.fog[2]);
     this.sun.color.setHex(m.sun);
+    this.sun.intensity = m.sunI || 1.2;
     this.sun.position.set(...m.sunDir);
     this.sun.target.position.set(0, 0, 0);
-    this.hemi.color.setHex(m.sky);
+    this.hemi.color.setHex(m.hemiSky !== undefined ? m.hemiSky : m.sky);    // ambient from above
     this.hemi.groundColor.setHex(m.amb);
+    this.hemi.intensity = m.hemiI || .8;
+    this.renderer.toneMappingExposure = m.exposure || 1.1;
+    if (m.fill) {                                  // a soft counter-light so shadows are not black
+      const f = new THREE.DirectionalLight(m.fill[0], m.fill[1]);
+      f.position.set(-m.sunDir[0], m.fillBelow ? -60 : Math.abs(m.sunDir[1]) * .6, -m.sunDir[2]);
+      this.arena.add(f);
+    }
+    /* image-based lighting from the map's own sky, so metal reflects something */
+    if (this.envMap) { this.envMap.dispose(); this.envMap = null; }
+    this.scene.environment = null;
+    if (b.skyTex && THREE.PMREMGenerator) {
+      try {
+        this.pmrem = this.pmrem || new THREE.PMREMGenerator(this.renderer);
+        const prev = b.skyTex.mapping;
+        b.skyTex.mapping = THREE.EquirectangularReflectionMapping;
+        this.envMap = this.pmrem.fromEquirectangular(b.skyTex).texture;
+        b.skyTex.mapping = prev;
+        this.scene.environment = this.envMap;
+      } catch (e) { this.scene.environment = null; }
+    }
+    this.buildAmbient(b.ambientCfg);
+    const anims = b.anims;
+    this.mapTick = dt => {
+      for (const fn of anims) fn(dt);
+      this.tickAmbient(dt);
+    };
+  }
+
+  /* floating motes / blowing sand / embers — one Points cloud per map */
+  buildAmbient(cfg) {
+    this.ambientCfg = cfg;
+    this.ambientPts = null;
+    if (!cfg || !THREE.Points) return;
+    const n = cfg.count, pos = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      pos[i * 3] = U.rand(-cfg.area, cfg.area);
+      pos[i * 3 + 1] = U.rand(cfg.yMin, cfg.yMax);
+      pos[i * 3 + 2] = U.rand(-cfg.area, cfg.area);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({
+      color: cfg.color, size: cfg.size, transparent: true, opacity: cfg.opacity,
+      depthWrite: false, sizeAttenuation: true, map: TEX.get('glow'),
+      blending: cfg.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    });
+    this.ambientPts = new THREE.Points(g, mat);
+    this.ambientPts.frustumCulled = false;
+    this.arena.add(this.ambientPts);
+    this.ambientT = 0;
+  }
+  tickAmbient(dt) {
+    const p = this.ambientPts, cfg = this.ambientCfg;
+    if (!p || !cfg) return;
+    this.ambientT += dt;
+    const a = p.geometry.attributes.position, arr = a.array, A = cfg.area;
+    const [vx, vy, vz] = cfg.drift;
+    for (let i = 0; i < arr.length; i += 3) {
+      arr[i] += (vx + Math.sin(this.ambientT * .7 + i) * .25) * dt;
+      arr[i + 1] += (vy + Math.cos(this.ambientT * .9 + i * .3) * .08) * dt;
+      arr[i + 2] += (vz + Math.cos(this.ambientT * .6 + i * .7) * .25) * dt;
+      if (arr[i] > A) arr[i] -= 2 * A; else if (arr[i] < -A) arr[i] += 2 * A;
+      if (arr[i + 2] > A) arr[i + 2] -= 2 * A; else if (arr[i + 2] < -A) arr[i + 2] += 2 * A;
+      if (arr[i + 1] > cfg.yMax) arr[i + 1] = cfg.yMin; else if (arr[i + 1] < cfg.yMin) arr[i + 1] = cfg.yMax;
+    }
+    a.needsUpdate = true;
   }
 
   spawnPoints() {
@@ -217,7 +295,7 @@ class Game {
   startRound() {
     if (this.cfg.map === 'random' && this.round > 1) this.loadMap(U.pick(MAPS).id);
     const sp = this.spawnPoints();
-    for (const f of this.fighters) { f.resetForRound(sp[f.slot]); f.netStarted = false; }
+    for (const f of this.fighters) { f.resetForRound(sp[f.slot]); }
     if (this.net.mode === 'host') {
       this.net.toAll({ k: 'round', n: this.round, map: this.map.id, spawns: sp });
     }
@@ -264,6 +342,7 @@ class Game {
 
   /* draft: winners get 1 card, losers get 2 (comeback) */
   beginDraft() {
+    this.clearPause();
     this.phase = 'draft';
     this.cardLog = [];
     if (document.pointerLockElement) document.exitPointerLock();
@@ -283,6 +362,7 @@ class Game {
   }
 
   nextPlayerPick() {
+    if (this.phase !== 'draft') return;            // time ran out between two picks
     if (this.playerPicks <= 0) { this.afterDraft(); return; }
     const total = (this.player.team === this.winnerTeam ? 1 : 2);
     const n = total - this.playerPicks + 1;
@@ -311,7 +391,12 @@ class Game {
   }
 
   hostFinishDraft() {
+    this.pendingNextRound = false;
     if (this.net.mode === 'host') {
+      for (; this.playerPicks > 0; this.playerPicks--) {     // I ran out of time myself
+        const h = draftHand(this.player, 1);
+        if (h.length) this.giveCard(this.player, h[0]);
+      }
       this.net.draftOpen = false;                            // nothing more may be applied
       for (const netId of [...this.net.awaitPicks]) {        // never picked -> pick for them
         const f = this.fighterByNet(netId);
@@ -337,6 +422,7 @@ class Game {
   }
 
   endMatch(team) {
+    this.clearPause();
     if (this.net.mode === 'host') this.net.toAll({ k: 'mend', team });
     this.phase = 'over';
     this.frozen = true;
@@ -349,6 +435,8 @@ class Game {
     if (this.phase === 'menu' || this.phase === 'over' || this.phase === 'draft') return;
     if (this.paused) return;
     this.paused = true;
+    document.getElementById('pausehint').textContent = this.net.on
+      ? 'The match is still going. Click resume to get back in.' : 'Click to resume';
     this.ui.show('#pause');
     if (document.pointerLockElement) document.exitPointerLock();
   }
@@ -356,6 +444,10 @@ class Game {
     this.paused = false;
     this.ui.hide('#pause');
     this.requestLock();
+  }
+  clearPause() {
+    this.paused = false;
+    this.ui.hide('#pause');
   }
   quitToMenu() {
     if (this.net.on) this.net.leave();
@@ -464,7 +556,7 @@ moveFighter(f, dt) {
   /* --- the long way down --- */
   if (f.pos.y < this.map.lowY) {
     if (!this.auth && f.isPlayer) {
-      this.net.toHost({ k: 'dead' });   // host confirms it and tells everyone
+      this.net.sendDead();              // host confirms it and tells everyone
       f.pos.y = this.map.lowY; f.vel.y = 0;
     } else {
       f.takeDamage(9999, f.lastAttacker || null, { trueDmg: true });
@@ -594,10 +686,13 @@ explode(pos, radius, dmg, owner, opts = {}) {
       const k = opts.knock * (1 - d / radius);
       const dx = mid.x - pos.x, dz = mid.z - pos.z;
       const l = Math.max(.6, Math.hypot(dx, dz));
-      e.vel.x += (dx / l) * k;
-      e.vel.z += (dz / l) * k;
-      e.vel.y += k * .45;
-      e.grounded = false;
+      const v = [(dx / l) * k, k * .45, (dz / l) * k];
+      if (e.remote && e.netId) {                    // they move themselves: tell them
+        this.net.toOne(e.netId, { k: 'kb', rd: this.round, v });
+      } else {
+        e.vel.x += v[0]; e.vel.y += v[1]; e.vel.z += v[2];
+        e.grounded = false;
+      }
     }
     if (owner && owner.isPlayer && dealt > 0) this.ui.hitmark(!e.alive);
   }
@@ -983,6 +1078,7 @@ menuCam(dt) {
   this.camera.position.set(Math.cos(this.menuA) * r, 22, Math.sin(this.menuA) * r);
   this.camera.lookAt(0, 3, 0);
   this.viewModel.visible = false;
+  if (this.mapTick) this.mapTick(dt);
   this.updateFx(dt);
 },
 
@@ -1056,9 +1152,9 @@ step(dt) {
   document.getElementById('lockhint').classList.toggle('hidden', !needLock);
 
   if (this.phase === 'draft') {
-    if (this.pendingNextRound && this.net.mode === 'host' &&
-        (this.net.awaitPicks.size === 0 || U.now() > this.net.draftDeadline)) {
-      this.pendingNextRound = false;
+    /* nobody can hold up the others for long, the host included */
+    if (this.net.mode === 'host' && (U.now() > this.net.draftDeadline ||
+        (this.pendingNextRound && this.net.awaitPicks.size === 0))) {
       this.hostFinishDraft();
     }
     this.updateFx(dt); this.updateCamera(dt); return;
@@ -1091,25 +1187,92 @@ step(dt) {
   this.updateDrones(dt);
   this.updateFields(dt);
   this.updateFx(dt);
+  if (this.mapTick) this.mapTick(dt);
   this.updateCamera(dt);
 
   this._sbT = (this._sbT || 0) + dt;
   if (this._sbT > .4) { this._sbT = 0; this.ui.scoreboard(this.fighters, this.winTarget, this.round); }
 },
 
+frameDt() {
+  const now = U.now();
+  const dt = Math.min(now - this.lastT, .06);  // don't let a stutter teleport anyone
+  this.lastT = now;
+  return dt;
+},
+
+/* Browsers stop drawing a tab you switch away from. Offline that is a free pause,
+   but online it would freeze the match for everyone, so a worker (which is not
+   throttled) keeps the simulation going until you come back. */
+startNetTicker() {
+  if (this.ticker || typeof Worker === 'undefined') return;
+  try {
+    const src = URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 33)'], { type: 'text/javascript' }));
+    this.ticker = new Worker(src);
+    this.ticker.onmessage = () => {
+      if (!document.hidden || !this.net.on || this.frozen) return;
+      if (this.phase === 'menu' || this.phase === 'over') return;
+      this.step(this.frameDt());
+    };
+  } catch (e) { this.ticker = null; }
+},
+
 loop() {
   requestAnimationFrame(this.loop);
-  const now = U.now();
-  let dt = now - this.lastT;
-  this.lastT = now;
-  if (dt > .06) dt = .06;                      // don't let a stutter teleport anyone
+  const dt = this.frameDt();
 
-  if (!this.paused) {
-    if (this.phase === 'menu' || this.phase === 'over') this.menuCamOrIdle(dt);
+  if (!this.paused || this.net.on) {
+    if (this.phase === 'preview') this.previewCam(dt);
+    else if (this.phase === 'menu' || this.phase === 'over') this.menuCamOrIdle(dt);
     else if (!this.frozen) this.step(dt);
   }
   this.ui.update(dt, this.player);
   this.renderer.render(this.scene, this.camera);
+},
+
+/* ?preview=<map>&view=<n>: frame an arena with no menu — for screenshots and art passes */
+startPreview(id, view) {
+  ['#menu', '#lobby', '#hud'].forEach(s => { const e = document.querySelector(s); if (e) e.classList.add('hidden'); });
+  this.loadMap(id);
+  this.phase = 'preview';
+  this.previewView = view || 0;
+  /* two figures for scale, standing between the camera and the middle */
+  const sp = this.map.spawns[0];
+  const len = Math.hypot(sp.x, sp.z) || 1;
+  this.previewDummies = [0, 1].map(i => {
+    const m = buildFighterMesh(TEAM_COLORS[i + 1]);
+    const d = 4.5 + i * 3, side = (i ? 1.8 : -1.6);
+    m.position.set(sp.x - sp.x / len * d + (sp.z / len) * side, sp.y || 0,
+                   sp.z - sp.z / len * d - (sp.x / len) * side);
+    m.rotation.y = Math.atan2(sp.x, sp.z);
+    this.arena.add(m);
+    return m;
+  });
+},
+previewCam(dt) {
+  const m = this.map, v = this.previewView;
+  this.viewModel.visible = false;
+  if (v === 1) {                                  // eye height at a spawn, looking in
+    const sp = m.spawns[0], y = (sp.y || 0) + PH.eye;
+    this.camera.position.set(sp.x, y, sp.z);
+    this.camera.lookAt(0, y - 1.2, 0);
+  } else if (v === 2) {                           // low across the arena from the side
+    const sp = m.spawns[2] || m.spawns[0], y = (sp.y || 0) + 3.5;
+    this.camera.position.set(sp.x * .9, y, sp.z * .9 + 6);
+    this.camera.lookAt(-sp.x * .3, y - 2.5, 0);
+  } else {                                        // elevated three-quarter overview
+    const h = m.previewDist || m.half;
+    this.camera.position.set(h * .92, h * .55 + 6, h * .92);
+    this.camera.lookAt(0, 1, 0);
+  }
+  if (this.map.sunDir) {
+    const c = this.camera.position;
+    this.sun.position.set(c.x + m.sunDir[0], m.sunDir[1], c.z + m.sunDir[2]);
+    this.sun.target.position.set(c.x, 0, c.z);
+    this.sun.target.updateMatrixWorld();
+  }
+  if (this.mapTick) this.mapTick(dt);
+  this.updateFx(dt);
 },
 
 menuCamOrIdle(dt) {
@@ -1122,6 +1285,39 @@ menuCamOrIdle(dt) {
 /* ================= boot ================= */
 const GAME = new Game();
 GAME.loadMap('foundry');
+(() => {
+  const q = new URLSearchParams(location.search);
+  const id = q.get('preview');
+  if (id && MAP_BY_ID[id]) GAME.startPreview(id, +(q.get('view') || 0));
+  /* ?info=1 — live render stats, for checking what a map costs */
+  if (q.get('info')) {
+    const box = document.createElement('div');
+    box.style.cssText = 'position:fixed;left:8px;top:8px;z-index:99;font:12px/1.5 monospace;color:#0f0;' +
+                        'background:rgba(0,0,0,.65);padding:6px 9px;border-radius:4px;white-space:pre;pointer-events:none';
+    document.body.appendChild(box);
+    let frames = 0, t0 = performance.now();
+    const tick = () => {
+      frames++;
+      const now = performance.now();
+      if (now - t0 > 500) {
+        const r = GAME.renderer.info;
+        box.textContent = `map        ${GAME.map ? GAME.map.id : '-'}
+fps        ${(frames * 1000 / (now - t0)).toFixed(0)}
+` +
+          `draw calls ${r.render.calls}
+triangles  ${r.render.triangles}
+geometries ${r.memory.geometries}
+` +
+          `textures   ${r.memory.textures}
+programs   ${r.programs ? r.programs.length : '-'}
+colliders  ${GAME.colliders.length}`;
+        frames = 0; t0 = now;
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+})();
 const unlockAudio = () => { GAME.initAudio(); if (GAME.actx && GAME.actx.state === 'suspended') GAME.actx.resume(); };
 addEventListener('mousedown', unlockAudio, { once: false });
 addEventListener('keydown', unlockAudio, { once: false });
@@ -1173,7 +1369,9 @@ startNetMatch(settings, netRoster) {
   this.ui.hide('#menu'); this.ui.hide('#lobby'); this.ui.hide('#endscreen'); this.ui.hide('#pause');
   this.paused = false;
   this.round = 1;
+  this.pendingNextRound = false;
   this.auth = this.net.isHost;
+  this.startNetTicker();
   this.cfg = Object.assign({}, settings);
 
   if (this.net.isHost) {
@@ -1197,7 +1395,6 @@ netStartRound(m) {
   for (const f of this.fighters) {
     const sp = m.spawns[f.slot] || m.spawns[0];
     f.resetForRound(sp);
-    f.netStarted = false;
   }
   this.grenades.forEach(g => this.scene.remove(g.mesh)); this.grenades = [];
   this.drones.forEach(d => this.scene.remove(d.mesh)); this.drones = [];
@@ -1219,6 +1416,7 @@ netEndRound(m) {
   this.ui.msg(m.w < 0 ? 'DRAW' : (won ? 'ROUND WON' : 'ROUND LOST'), '', 2.5);
 },
 netDraft(m) {
+  this.clearPause();
   this.phase = 'draft';
   if (document.pointerLockElement) document.exitPointerLock();
   this.net.draftTotal = 0;
@@ -1228,6 +1426,7 @@ netDraft(m) {
   this.netNextPick(m.w);
 },
 netNextPick(winnerTeam) {
+  if (this.phase !== 'draft') return;        // time ran out between two picks
   const q = this.net.draftQueue;
   if (!q.length) { this.ui.draftWaiting('Waiting for the other players…'); return; }
   const hand = q.shift();
@@ -1252,6 +1451,7 @@ netCards(list) {
   this.ui.buildHud(this.player);
 },
 netEndMatch(team) {
+  this.clearPause();
   this.phase = 'over';
   this.frozen = true;
   if (document.pointerLockElement) document.exitPointerLock();
@@ -1276,10 +1476,11 @@ netFx(m) {
 netDropped(reason) {
   this.net.mode = 'off';
   this.auth = true;
+  this.paused = false;
   this.phase = 'menu';
   this.frozen = true;
   this.ui.hudOn(false);
-  this.ui.hide('#draft'); this.ui.hide('#pause');
+  this.ui.hide('#draft'); this.ui.hide('#pause'); this.ui.hide('#endscreen');
   if (document.pointerLockElement) document.exitPointerLock();
   this.ui.show('#menu');
   this.ui.lobbyError(reason || 'Disconnected.');
@@ -1328,18 +1529,22 @@ applyElements(shooter, target) {
   for (const k of order) if (e[k] > 0) ST.apply(this, target, k, e[k], shooter, opts);
 },
 
-/* ---- smooth the other players toward what the host last told us ---- */
+/* ---- replay the other players' movement, slightly in the past ---- */
 lerpRemote(f, dt) {
-  const t = f.netTarget;
+  /* a guest hears everyone through the host; the host hears each guest directly */
+  const clock = this.net.isGuest ? this.net.clock : f.clock;
+  if (clock === f.clock) clock.tick(dt);
+  const t = f.track.at(clock.time());
   if (!t) return;
-  const k = 1 - Math.pow(0.0008, dt);
-  const px = f.pos.x, pz = f.pos.z;
-  f.pos.x = U.lerp(f.pos.x, t.x, k);
-  f.pos.y = U.lerp(f.pos.y, t.y, k);
-  f.pos.z = U.lerp(f.pos.z, t.z, k);
-  f.yaw += U.angDiff(f.yaw, t.yaw) * k;
-  f.pitch += U.angDiff(f.pitch, t.pitch) * k;
-  f.bob += Math.hypot(f.pos.x - px, f.pos.z - pz) * 1.7;
+  const dx = t.x - f.pos.x, dz = t.z - f.pos.z;
+  f.pos.x = t.x; f.pos.y = t.y; f.pos.z = t.z;
+  f.yaw = t.yaw; f.pitch = t.pitch;
+  /* measured speed drives the walk animation and lets bots lead their aim */
+  const step = Math.hypot(dx, dz), k = Math.min(1, dt * 12);
+  if (dt > 0 && step < TELEPORT) {
+    f.vel.x = U.lerp(f.vel.x, dx / dt, k); f.vel.z = U.lerp(f.vel.z, dz / dt, k);
+    f.bob += step * 1.7;
+  }
 },
 
 /* ---- guests draw the host's grenades / drones / fields ---- */

@@ -1,0 +1,12 @@
+# One-click permanent hosting on https://render.com (free plan).
+# Pick the region closest to the middle of everyone who plays: every shot travels
+# through it. Choices: oregon, ohio, virginia, frankfurt, singapore.
+services:
+  - type: web
+    name: cardfire
+    runtime: node
+    plan: free
+    region: virginia
+    buildCommand: "true"
+    startCommand: node server/server.js
+    healthCheckPath: /healthz

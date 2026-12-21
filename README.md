@@ -7,56 +7,58 @@ or up to **4 players online**.
 Open **index.html** in a browser. No server, no build step, no internet needed
 (Three.js is vendored in `vendor/`).
 
-## Playing with friends
+## Playing online
 
-One person hosts. On that machine:
+### Friends anywhere in the world
+Double-click **play-online.bat** (or run `npm run online`). It starts the game and opens a
+free Cloudflare tunnel to it: a temporary public `https://` address, with no account and no
+router settings. The first run downloads Cloudflare's tunnel program (about 60 MB, checked
+against a pinned fingerprint).
 
-```
-node server/server.js
-```
+Then **PLAY ONLINE** → **HOST A GAME** → **COPY INVITE LINK**, and send the link. Your
+friend only needs a browser. Keep the window open while you play; the address changes
+every time you start it.
 
-(or double-click **start-server.bat** on Windows, or run `npm start`)
+### Friends on the same wifi
+Double-click **start-server.bat** (or run `npm start`) and use the invite link the same way.
 
-It prints the addresses to use:
+### An address that is always up
+Host it for good and **QUICK MATCH** pairs up whoever is on it. [render.yaml](render.yaml)
+sets this up on Render's free plan: sign in at render.com, choose *New → Blueprint*, and pick
+this repository. The free plan sleeps when nobody is playing, so the first visit can take
+about a minute. Choose the `region` in that file closest to the middle of your players. Any
+other host that runs Node works too: `node server/server.js`, with the port in `PORT`.
 
-```
-  You:            http://localhost:8080
-  Friends (LAN):  http://192.168.1.20:8080
-```
-
-Everyone opens that address in a browser → **PLAY WITH FRIENDS** → the host clicks
-**HOST A GAME** and reads out the 4-letter code → everyone else types it and clicks
-**JOIN**. The host picks mode, rounds, map and bot skill, then hits **START MATCH**.
-
-- **Up to 4 players.** Empty slots are filled with bots, so 2 friends can play 2v2
-  with a bot each, or 1v1v1v1 with two bots.
-- Players fill team slots in join order — in `2v2` the first two to join are a team.
-  The lobby shows the matchup (`YOU + ONYX vs GUEST + BOT`) before you start.
-- If someone drops mid-match a bot takes over their fighter and the match continues.
-  If the **host** drops, the room closes and everyone returns to the lobby.
-- **Friends over the internet:** the server is a normal HTTP server, so host it
-  anywhere that gives you a public URL (Render, Railway, a VPS, or a tunnel like
-  `ngrok http 8080` / `cloudflared`). Over HTTPS the game uses `wss://` automatically.
-- Opened `index.html` as a file instead of through the server? The lobby then shows a
-  **Server address** box — type the address the host's server printed.
+### Good to know
+- **Up to 4 players.** Empty slots are filled with bots.
+- Players fill team slots in join order: in `2v2` the first two to join are a team.
+- **Quick match** starts by itself: 4 seconds after the room fills, or 15 seconds after a
+  second player arrives (bots take the rest).
+- The number under the round counter is the delay to the other players. Under 120 ms is
+  great, up to 250 ms is fine.
+- If someone drops mid-match a bot takes over. If the **host** drops, the match ends.
+- Opened `index.html` as a file? The lobby shows a **Server address** box instead.
 
 ### How the netcode works
-One player is the **host** and owns the truth: health, kills, rounds, cards and all
-the bots. Everyone simulates their own body locally, so your own movement and
-shooting have no input lag, and reports it to the host 30 times a second. The host
-sends the authoritative world back 20 times a second, and the other players are
-interpolated smoothly between those updates.
+One player is the **host** and owns the truth: health, kills, rounds, cards and the bots.
+Everyone simulates their own body, so your own movement and shooting have no input lag.
 
-The host trusts the hit reports it receives (with a damage sanity clamp). That is the
-right trade for playing with people you invited — it keeps shooting responsive — but
-it does mean you shouldn't host a public game for strangers.
+- **You hit what you see.** The shooter's screen decides, so there is no leading for lag.
+  The flip side: at high ping you can be hit just after reaching cover.
+- **Smooth movement.** Other players are replayed about 0.1 s in the past; that grows by
+  itself on an uneven connection (`NetClock` and `Track` in `js/net.js`).
+- **No stragglers.** Messages carry their round, so a late hit can't land in the next one.
+
+The server only hands out the game's own files, limits message size and rate, and stops
+guests from sending anything only the host may say. The host still trusts guests' hit
+reports, so it is **not cheat-proof** against a determined stranger.
 
 ## Setup options
 | Option | Choices |
 |---|---|
 | Mode | `1v1` · `2v2` · `1v1v1` · `1v1v1v1` |
 | Rounds | first side to **3 / 5 / 7 / 11** round wins |
-| Map | Foundry · Dunes · Skyfort · Colosseum · Random (new arena every round) |
+| Map | **Foundry** (industrial dusk, catwalks, a lit skyline) · **Dunes** (sandstone fort, boulders, palms) · **Skyfort** (floating platforms over a glowing abyss) · **Colosseum** (a packed arena at sunset) · Random (new arena every round) |
 | Bot skill | Rookie / Veteran / Elite — aim speed, reaction time and ability use |
 
 ## Controls
@@ -143,7 +145,23 @@ style.css         all UI styling               js/net.js       multiplayer sync
 js/util.js        math, AABB, pools            js/ui.js        menus, HUD, draft, lobby
 js/cards.js       card pool + abilities        js/game.js      engine: scene, rounds, combat, fx
 js/maps.js        the four arenas              server/server.js  HTTP + room server
-js/status.js      elements, combos, shield     
+js/textures.js    procedural surface textures  js/status.js      elements, combos, shield
 js/weapons.js     weapon stats + meshes        server/ws.js      WebSocket (no dependencies)
+server/online.js  public address for faraway friends
 js/fighter.js     physics, weapon, stats       vendor/         Three.js r150
 ```
+
+## For developers
+Two URL switches help when working on the maps:
+
+- `?preview=<map>&view=<0|1|2>` skips the menu and frames an arena — an overview,
+  eye level from a spawn, or a low side angle. Maps: `foundry`, `dunes`, `skyfort`,
+  `colosseum`.
+- `?info=1` overlays live render stats: draw calls, triangles, textures, shader
+  programs and collider count.
+
+Every surface texture is drawn procedurally at load (`js/textures.js`), so the game
+still ships with no image files. In `js/maps.js`, `build()` places the **solid**
+geometry that defines collision; `decorate()` adds detail that never collides, and
+is only ever placed where nobody can walk through it — on walls, overhead, flat on the
+floor, on unreachable ledges, or outside the arena.

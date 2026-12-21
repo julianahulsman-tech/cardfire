@@ -152,6 +152,18 @@ class UI {
       this.msgT -= dt;
       if (this.msgT <= 0) $('#centermsg').classList.remove('show');
     }
+    this.netT = (this.netT || 0) - dt;
+    if (this.netT <= 0) { this.netT = .5; this.netStat(); }
+  }
+
+  /* how far away the others are. The host shows its slowest guest. */
+  netStat() {
+    const net = this.g.net, el = $('#netstat');
+    const ms = !net.on ? 0 : net.isGuest ? net.matchPing : Math.max(0, ...Object.values(net.guestPings));
+    el.classList.toggle('hidden', !ms);
+    if (!ms) return;
+    el.textContent = ms + ' ms';
+    el.style.color = ms < 120 ? '#3ddc84' : ms < 250 ? '#ffc94d' : '#ff6b6b';
   }
 
   scoreboard(fighters, target, round) {
@@ -282,6 +294,7 @@ initLobby() {
     const b = e.target.closest('.lopt'); if (!b) return;
     if (!net.isHost) return;
     const key = b.parentElement.dataset.key;
+    if (net.pub && key === 'mode') { this.lobbyNote('Quick match players queued for this mode, so it stays'); return; }
     const spec = LOBBY_OPTS.find(o => o.key === key);
     this.cfg[key] = spec.num ? +b.dataset.v : b.dataset.v;
     this.lobbyPaint();
@@ -293,12 +306,26 @@ initLobby() {
     this.show('#lobby');
     this.lobbyConnectView();
   };
+  $('#quick-mode').innerHTML = LOBBY_OPTS[0].opts.map(([v, t]) =>
+    `<button class="lopt" data-v="${v}">${t}</button>`).join('');
+  $('#quick-mode').addEventListener('click', e => {
+    const b = e.target.closest('.lopt'); if (!b) return;
+    this.cfg.mode = b.dataset.v;
+    this.quickPaint();
+  });
+  $('#quickbtn').onclick = () => this.lobbyGo('quick');
+  $('#invitebtn').onclick = () => this.copyInvite();
   $('#lobbymenubtn').onclick = () => { this.hide('#lobby'); this.show('#menu'); };
   $('#hostbtn').onclick = () => this.lobbyGo('host');
   $('#joinbtn').onclick = () => this.lobbyGo('join');
   $('#pcode').addEventListener('keydown', e => { if (e.key === 'Enter') this.lobbyGo('join'); });
   $('#startbtn').onclick = () => {
     if (!net.isHost) return;
+    const seats = slotTeamsFor(this.cfg.mode).length;
+    if (net.roster.length > seats) {
+      this.lobbyNote(`Only ${seats} can play this mode and ${net.roster.length} are here. Pick a bigger mode.`);
+      return;
+    }
     if (net.roster.length < 2 && !confirm('Start with no other players? Bots will fill in.')) return;
     net.send({ t: 'settings', settings: this.netSettings() });
     net.send({ t: 'start' });
@@ -312,6 +339,59 @@ initLobby() {
     const saved = localStorage.getItem('cardfire.name');
     if (saved) $('#pname').value = saved;
   } catch (e) {}
+
+  /* opened from an invite link: straight to the lobby with the code filled in */
+  const code = (new URLSearchParams(location.search || '').get('join') || '').replace(/[^\w]/g, '').toUpperCase().slice(0, 4);
+  if (code) {
+    this.hide('#menu');
+    this.lobbyConnectView();
+    $('#pcode').value = code;
+    $('#lobby-how').textContent = 'You have been invited! Type your name and press JOIN.';
+    try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  }
+},
+
+quickPaint() {
+  $('#quick-mode').querySelectorAll('.lopt').forEach(b => b.classList.toggle('sel', b.dataset.v === this.cfg.mode));
+},
+
+/* "3 players online" under the quick match button */
+quickStat() {
+  const el = $('#quick-stat');
+  el.textContent = '';
+  if (location.protocol === 'file:' || typeof fetch === 'undefined') return;
+  fetch('/healthz').then(r => r.json()).then(s => {
+    el.textContent = s.waiting ? `${s.waiting} waiting for a match right now`
+      : s.online ? `${s.online} online on this server` : 'Nobody is on this server yet. Start a match and others can join you.';
+  }).catch(() => {});
+},
+
+copyInvite() {
+  const { url } = this.g.net.invite();
+  const done = ok => {
+    $('#invitebtn').textContent = ok ? 'COPIED! SEND IT TO A FRIEND' : 'COPY THIS LINK:';
+    if (!ok) $('#invitenote').textContent = url;
+    setTimeout(() => { $('#invitebtn').textContent = 'COPY INVITE LINK'; }, 2500);
+  };
+  /* the clipboard API only exists on https and localhost */
+  const old = () => {
+    const t = document.createElement('textarea');
+    t.value = url; document.body.appendChild(t); t.select();
+    let ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+    t.remove(); done(ok);
+  };
+  if (navigator.clipboard) navigator.clipboard.writeText(url).then(() => done(true), old); else old();
+},
+
+lobbyCount(s) {
+  clearInterval(this.countIv);
+  const el = $('#count');
+  el.classList.toggle('hidden', !s);
+  if (!s) return;
+  let left = s;
+  const paint = () => { el.textContent = left > 0 ? 'Match starts in ' + left : 'Starting…'; };
+  paint();
+  this.countIv = setInterval(() => { left--; paint(); if (left <= 0) clearInterval(this.countIv); }, 1000);
 },
 
 netSettings() {
@@ -327,7 +407,9 @@ lobbyConnectView() {
   $('#serverwrap').classList.toggle('hidden', !onFile);
   $('#lobby-fine').textContent = onFile
     ? 'You opened the game from a file, so type the address the server printed (for example 192.168.1.20:8080).'
-    : 'Everyone must be on the same server. Start it with: node server/server.js';
+    : '';
+  this.quickPaint();
+  this.quickStat();
 },
 
 lobbyGo(what) {
@@ -336,13 +418,17 @@ lobbyGo(what) {
   try { localStorage.setItem('cardfire.name', name); } catch (e) {}
   const custom = $('#pserver') ? ($('#pserver').value || '').trim() : '';
   if (custom) {
-    net.customUrl = /^wss?:\/\//.test(custom) ? custom : 'ws://' + custom.replace(/^https?:\/\//, '');
+    /* https and plain domain names are secure; bare IPs and host:port are a server at home */
+    const host = custom.toLowerCase().replace(/^\w+:\/\//, '').split(/[\/?]/)[0];
+    const secure = /^(https|wss):/i.test(custom) || (!/^\w+:\/\//.test(custom) && /[a-z]\.[a-z]+$/.test(host));
+    net.customUrl = (secure ? 'wss://' : 'ws://') + host;
   } else {
     net.customUrl = null;
   }
   $('#lobby-err').classList.add('hidden');
   const fail = e => this.lobbyError(e.message || String(e));
   if (what === 'host') net.create(name, this.netSettings()).catch(fail);
+  else if (what === 'quick') net.quick(name, this.netSettings()).catch(fail);
   else {
     const code = ($('#pcode').value || '').toUpperCase().trim();
     if (code.length < 3) { this.lobbyError('Type the 4-letter code your friend gave you.'); return; }
@@ -357,9 +443,16 @@ lobbyEnter(net) {
   $('#lobby-room').classList.remove('hidden');
   $('#lobbyback').classList.add('hidden');
   $('#roomcode').innerHTML = 'CODE <b>' + net.code + '</b>';
-  $('#roomhint').textContent = net.isHost
-    ? 'Share that code. Up to 4 players; empty slots are filled with bots.'
-    : 'Waiting for the host to start the match.';
+  $('#roomhint').textContent = net.pub
+    ? (net.isHost ? 'Looking for opponents… the match starts by itself, or press START to begin with bots.'
+                  : 'Opponent found! The match starts by itself.')
+    : net.isHost ? 'Share that code. Up to 4 players; empty slots are filled with bots.'
+                 : 'Waiting for the host to start the match.';
+  this.lobbyCount(0);
+  $('#invitebtn').textContent = 'COPY INVITE LINK';
+  $('#invitenote').textContent = net.invite().far
+    ? 'The link works from anywhere in the world.'
+    : 'This link only works on your own wifi. For friends further away, close the server and run play-online.bat instead.';
   $('#startbtn').classList.toggle('hidden', !net.isHost);
   $('#settingsowner').textContent = net.isHost ? '(you choose)' : '(the host chooses)';
   $('#lobby-settings').classList.toggle('readonly', !net.isHost);

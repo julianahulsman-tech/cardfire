@@ -7,6 +7,10 @@
 const crypto = require('crypto');
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
+const MAX_MSG = 64 * 1024;       // the largest real message is a few KB
+const PING_MS = 10000;           // also keeps proxies from closing a quiet connection
+const DEAD_MS = 35000;           // nothing heard for this long = the link is dead
+
 const OP = { CONT: 0x0, TEXT: 0x1, BIN: 0x2, CLOSE: 0x8, PING: 0x9, PONG: 0xA };
 
 function accept(key) {
@@ -48,16 +52,20 @@ class Conn {
     socket.on('close', () => this.shutdown('socket closed'));
     socket.on('error', () => this.shutdown('socket error'));
     socket.setNoDelay(true);
+    this.heard = Date.now();
     this.aliveT = setInterval(() => {
       if (!this.open) return;
+      if (Date.now() - this.heard > DEAD_MS) { this.shutdown('timed out'); return; }
       try { this.socket.write(encode(Buffer.alloc(0), OP.PING)); } catch (e) { this.shutdown('ping failed'); }
-    }, 25000);
+    }, PING_MS);
   }
   send(str) {
     if (!this.open) return false;
     try { this.socket.write(encode(str)); return true; }
     catch (e) { this.shutdown('write failed'); return false; }
   }
+  /* bytes accepted but not yet on the wire: grows when the player's link is slow */
+  queued() { return this.socket.writableLength || 0; }
   close(code = 1000) {
     if (!this.open) return;
     const b = Buffer.alloc(2); b.writeUInt16BE(code, 0);
@@ -73,9 +81,11 @@ class Conn {
   }
 
   feed(chunk) {
+    if (!this.open) return;
+    this.heard = Date.now();
     this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
     /* parse every complete frame currently buffered */
-    for (;;) {
+    while (this.open) {
       const b = this.buf;
       if (b.length < 2) return;
       const fin = (b[0] & 0x80) !== 0;
@@ -92,6 +102,7 @@ class Conn {
         if (hi !== 0) { this.close(1009); return; }        // > 4GB: refuse
         len = lo; off += 8;
       }
+      if (len > MAX_MSG) { this.close(1009); return; }      // checked before buffering it
       let mask = null;
       if (masked) {
         if (b.length < off + 4) return;
@@ -115,6 +126,7 @@ class Conn {
 
       if (opcode === OP.CONT) {
         this.frags.push(payload);
+        if (this.frags.reduce((n, p) => n + p.length, 0) > MAX_MSG) { this.close(1009); return; }
       } else {
         this.frags = [payload];
         this.fragOp = opcode;
@@ -133,6 +145,7 @@ class Conn {
 /* Attach to an http.Server. onConnection(conn, req) */
 function attach(server, onConnection) {
   server.on('upgrade', (req, socket) => {
+    socket.on('error', () => {});
     const key = req.headers['sec-websocket-key'];
     if ((req.headers.upgrade || '').toLowerCase() !== 'websocket' || !key) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');

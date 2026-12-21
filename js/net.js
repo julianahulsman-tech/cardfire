@@ -5,10 +5,70 @@
    rounds, cards, bots). Everyone simulates their own body locally so
    movement and shooting feel instant, and reports it to the host.
    Fine for playing with friends; it trusts the people you invite.
+
+   Built to stay playable at 100-300 ms:
+   - you hit what you SEE: the shooter decides, so no leading for lag
+   - other players are replayed slightly in the past (NetClock), with
+     just enough delay to hide how unevenly packets arrive
+   - messages carry their round, so stragglers can't touch the next one
    ============================================================ */
 
 const SNAP_HZ = 20;      // host -> guests
 const STATE_HZ = 30;     // guest -> host
+
+/* Turns uneven packet arrivals into an even playback time.
+   Tracks the sender's clock from the FASTEST packets seen, measures how late the
+   others run, and plays back far enough behind to cover that. */
+class NetClock {
+  constructor(step) { this.step = step; this.off = null; this.late = 0; this.delay = step * 2; }
+  /* ts: the sender's own clock, in seconds */
+  stamp(ts) {
+    const lag = U.now() - ts;
+    if (this.off === null) this.off = lag;
+    else if (lag < this.off) {                             // a faster packet than ever:
+      this.delay += this.off - lag;                        // absorb it, so playback doesn't skip
+      this.off = lag;
+    }
+    else this.off += (lag - this.off) * .002;              // follow slow clock drift
+    this.late = Math.max(lag - this.off, this.late * .995);
+  }
+  /* once per frame; stretches time a little rather than jumping */
+  tick(dt) {
+    const want = U.clamp(this.step * 1.3 + this.late, this.step * 1.5, .35);
+    this.delay += U.clamp(want - this.delay, -.05 * dt, .2 * dt);
+  }
+  time() { return U.now() - (this.off || 0) - this.delay; }
+}
+
+/* one fighter's recent positions, sampled at a NetClock time */
+const TELEPORT = 7;              // metres between two updates: a respawn, not a sprint
+const EXTRAPOLATE = .12;         // seconds we'll guess ahead when packets are missing
+class Track {
+  constructor() { this.b = []; }
+  clear() { this.b.length = 0; }
+  push(t, x, y, z, yaw, pitch) {
+    const b = this.b, l = b[b.length - 1];
+    if (l && t <= l.t) return;
+    if (l && Math.hypot(x - l.x, y - l.y, z - l.z) > TELEPORT) b.length = 0;
+    b.push({ t, x, y, z, yaw, pitch });
+    if (b.length > 40) b.shift();
+  }
+  last() { return this.b[this.b.length - 1]; }
+  at(t) {
+    const b = this.b, n = b.length;
+    if (!n) return null;
+    if (t <= b[0].t || n === 1) return b[0];
+    let i = n - 1;
+    while (i > 0 && b[i - 1].t > t) i--;
+    const p = b[i - 1], q = b[i];
+    const k = (Math.min(t, q.t + EXTRAPOLATE) - p.t) / (q.t - p.t);
+    const k1 = Math.min(1, k);                             // never guess where someone will aim
+    return {
+      x: U.lerp(p.x, q.x, k), y: U.lerp(p.y, q.y, k1), z: U.lerp(p.z, q.z, k),
+      yaw: p.yaw + U.angDiff(p.yaw, q.yaw) * k1, pitch: U.lerp(p.pitch, q.pitch, k1),
+    };
+  }
+}
 
 class Net {
   constructor(game) {
@@ -20,9 +80,12 @@ class Net {
     this.mode = 'off';            // 'off' | 'host' | 'guest'
     this.roster = [];
     this.settings = null;
-    this.ping = 0;
-    this.seq = 0;
-    this.snapT = 0; this.stateT = 0; this.pingT = 0;
+    this.ping = 0;                // to the server
+    this.matchPing = 0;           // all the way to the host and back
+    this.seq = 0; this.lastSeq = 0;
+    this.clock = new NetClock(1 / SNAP_HZ);
+    this.guestPings = {};         // host: netId -> ms
+    this.snapT = 0; this.stateT = 0; this.pingT = 0; this.deadT = 0;
     this.pendingHits = [];
     this.netEnts = { gren: [], drone: [], field: [] };
     this.draftPicks = {};         // host: netId -> [cardIds]
@@ -40,27 +103,49 @@ class Net {
     return proto + '//' + location.host;
   }
   connect() {
-    if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return Promise.resolve();
+    if (this.ws && this.ws.readyState === 1) return Promise.resolve();
+    if (this.connecting) return this.connecting;              // double-clicked
+    this.connecting = this.dial().finally(() => { this.connecting = null; });
+    return this.connecting;
+  }
+  dial() {
     return new Promise((res, rej) => {
       let ws;
       try { ws = new WebSocket(this.url()); }
       catch (e) { rej(new Error('Bad server address')); return; }
       this.ws = ws;
-      const to = setTimeout(() => { try { ws.close(); } catch (e) {} rej(new Error('Could not reach the server')); }, 6000);
-      ws.onopen = () => { clearTimeout(to); res(); };
+      const to = setTimeout(() => { try { ws.close(); } catch (e) {} rej(new Error('Could not reach the server')); }, 12000);
+      ws.onopen = () => { clearTimeout(to); this.startPinging(ws); res(); };
       ws.onerror = () => { clearTimeout(to); rej(new Error('Could not reach the server')); };
-      ws.onclose = () => { if (this.on) this.onClosed('Lost connection to the server.'); };
+      ws.onclose = () => {
+        clearInterval(this.pingIv);
+        if (this.ws === ws && (this.on || this.code)) this.onClosed('Lost connection to the server.');
+      };
       ws.onmessage = e => {
-        let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+        if (this.ws !== ws) return;                           // a connection we already left
+        /* strangers can be on the other end: no text they send may contain markup */
+        let m;
+        try { m = JSON.parse(e.data, (k, v) => typeof v === 'string' ? v.replace(/[<>&"`]/g, '') : v); }
+        catch (err) { return; }
         this.handle(m);
       };
     });
   }
+  startPinging(ws) {
+    clearInterval(this.pingIv);
+    this.ping = 0;
+    const go = () => { if (this.ws === ws) this.send({ t: 'ping', ts: Math.round(U.now() * 1000) }); };
+    go();
+    this.pingIv = setInterval(go, 2000);
+  }
+  /* my upload is backed up: skip updates that the next one replaces anyway */
+  get congested() { return !!this.ws && this.ws.bufferedAmount > 24000; }
   send(o) {
     if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(o));
   }
   toHost(m) { this.send({ t: 'r', to: 'host', m }); }
   toAll(m) { this.send({ t: 'r', to: 'all', m }); }
+  toOne(id, m) { this.send({ t: 'r', to: id, m }); }          // host only
 
   async create(name, settings) {
     await this.connect();
@@ -70,12 +155,29 @@ class Net {
     await this.connect();
     this.send({ t: 'join', code, name });
   }
+  async quick(name, settings) {
+    await this.connect();
+    this.send({ t: 'quick', name, settings });
+  }
   leave() {
     this.send({ t: 'leave' });
-    this.mode = 'off';
-    this.code = ''; this.roster = []; this.isHost = false;
-    try { if (this.ws) this.ws.close(); } catch (e) {}
+    this.reset();
+  }
+  reset() {
+    const ws = this.ws;
     this.ws = null;
+    this.mode = 'off';
+    this.code = ''; this.roster = []; this.isHost = false; this.pub = false;
+    clearInterval(this.pingIv);
+    try { if (ws) ws.close(); } catch (e) {}
+  }
+  /* what to send a friend. far: does it work beyond this house? */
+  invite() {
+    const tail = '/?join=' + this.code;
+    if (this.publicUrl) return { url: this.publicUrl + tail, far: true };
+    if (this.customUrl) return { url: this.customUrl.replace(/^ws/, 'http').replace(/\/$/, '') + tail, far: /^wss:/.test(this.customUrl) };
+    if (/^(localhost|127\.)/.test(location.hostname || '')) return { url: (this.lanUrl || location.origin) + tail, far: false };
+    return { url: location.origin + tail, far: location.protocol === 'https:' };
   }
 
   /* ---------------- lobby / control messages ---------------- */
@@ -85,6 +187,7 @@ class Net {
       case 'joined':
         this.id = m.id; this.code = m.code; this.isHost = m.host;
         this.roster = m.roster; this.settings = m.settings;
+        this.pub = !!m.pub; this.publicUrl = m.url || ''; this.lanUrl = m.lan || '';
         g.ui.lobbyEnter(this);
         break;
       case 'roster':
@@ -98,6 +201,7 @@ class Net {
         g.ui.lobbyNote((m.name || 'A player') + ' left');
         if (this.isHost && g.phase !== 'menu') this.hostTakeover(m.id, m.name);
         break;
+      case 'count': g.ui.lobbyCount(m.s); break;
       case 'settings':
         this.settings = m.settings;
         g.ui.lobbySettings(m.settings);
@@ -106,6 +210,12 @@ class Net {
         this.settings = m.settings;
         this.roster = m.roster;
         this.mode = this.isHost ? 'host' : 'guest';
+        /* a new match may have a new host, whose counters start over */
+        this.lastSeq = 0; this.matchPing = 0; this.guestPings = {};
+        this.clock = new NetClock(1 / SNAP_HZ);
+        this.pendingHits.length = 0; this.draftQueue = [];
+        this.awaitPicks.clear(); this.draftOpen = false;
+        this.pingT = 0;
         g.startNetMatch(m.settings, m.roster);
         break;
       case 'lobby':
@@ -130,9 +240,7 @@ class Net {
   }
   onClosed(reason) {
     const wasOn = this.on;
-    this.mode = 'off';
-    this.code = ''; this.roster = []; this.isHost = false;
-    this.ws = null;
+    this.reset();
     if (wasOn) this.g.netDropped(reason);
     else this.g.ui.lobbyError(reason);
   }
@@ -140,15 +248,21 @@ class Net {
   /* ---------------- per-frame ---------------- */
   tick(dt) {
     if (!this.on) return;
-    this.pingT -= dt;
-    if (this.pingT <= 0) { this.pingT = 2; this.send({ t: 'ping', ts: Math.round(U.now() * 1000) }); }
-
+    this.clock.tick(dt);
     if (this.mode === 'host') {
       this.snapT -= dt;
-      if (this.snapT <= 0) { this.snapT = 1 / SNAP_HZ; this.sendSnapshot(); }
+      if (this.snapT <= 0) {
+        this.snapT = Math.max(0, this.snapT + 1 / SNAP_HZ);
+        if (!this.congested) this.sendSnapshot();
+      }
     } else {
       this.stateT -= dt;
-      if (this.stateT <= 0) { this.stateT = 1 / STATE_HZ; this.sendState(); }
+      if (this.stateT <= 0) {
+        this.stateT = Math.max(0, this.stateT + 1 / STATE_HZ);
+        if (!this.congested) this.sendState();
+      }
+      this.pingT -= dt;
+      if (this.pingT <= 0) { this.pingT = 1.5; this.toHost({ k: 'pg', ts: Math.round(U.now() * 1000), ms: this.matchPing }); }
     }
   }
 
@@ -165,9 +279,10 @@ class Net {
       r2(x.shieldT),
       r2(x.st.burn), r2(x.st.pois), r2(x.st.wet), r2(x.st.stun), Math.round(x.st.chill),
       r2(Math.max(0, x.shieldReady - U.now())), r2(x.st.lock), r2(x.st.blind),
+      r2(Math.max(0, x.slowUntil - U.now())), x.bloodStacks,
     ]);
     this.toAll({
-      k: 'snap', q: ++this.seq, ph: g.phase, pt: r2(g.phaseT || 0), rd: g.round, f,
+      k: 'snap', q: ++this.seq, ts: Math.round(U.now() * 1000), ph: g.phase, pt: r2(g.phaseT || 0), rd: g.round, f,
       gr: g.grenades.map(x => [r2(x.pos.x), r2(x.pos.y), r2(x.pos.z)]),
       dr: g.drones.map(x => [r2(x.pos.x), r2(x.pos.y), r2(x.pos.z), x.owner.slot]),
       fd: g.fields.map(x => [r2(x.pos.x), r2(x.pos.z), x.radius]),
@@ -180,10 +295,26 @@ class Net {
     if (!p) return;
     const r2 = v => Math.round(v * 100) / 100;
     this.toHost({
-      k: 'st', x: r2(p.pos.x), y: r2(p.pos.y), z: r2(p.pos.z),
+      k: 'st', rd: this.g.round, ts: Math.round(U.now() * 1000),
+      x: r2(p.pos.x), y: r2(p.pos.y), z: r2(p.pos.z),
       yw: r2(p.yaw), pt: r2(p.pitch), cl: p.clip, rl: p.reloading ? 1 : 0,
       gd: p.shieldUp ? 1 : 0,
     });
+  }
+
+  /* cast from where I really am, not where the host last saw me */
+  sendAbility(id) {
+    const p = this.g.player, r2 = v => Math.round(v * 100) / 100;
+    this.toHost({ k: 'ab', rd: this.g.round, i: id, p: [r2(p.pos.x), r2(p.pos.y), r2(p.pos.z)], yw: r2(p.yaw), pt: r2(p.pitch) });
+  }
+  sendSlam() {
+    const p = this.g.player.pos;
+    this.toHost({ k: 'slam', rd: this.g.round, p: [p.x, p.y, p.z] });
+  }
+  sendDead() {                       // I keep falling until the host answers: don't repeat it every frame
+    if (U.now() < this.deadT) return;
+    this.deadT = U.now() + .5;
+    this.toHost({ k: 'dead', rd: this.g.round });
   }
 
   /* bullets: one message carries the tracer and any hits it scored */
@@ -192,6 +323,7 @@ class Net {
     this.toAll({
       k: 'sh', a: [r2(from.x), r2(from.y), r2(from.z)], b: [r2(to.x), r2(to.y), r2(to.z)],
       s: slot === undefined ? (this.g.player ? this.g.player.slot : 0) : slot,
+      rd: this.g.round,
       h: hits && hits.length ? hits : undefined,
     });
   }
@@ -214,26 +346,63 @@ class Net {
       case 'fx':    g.netFx(m); break;
       case 'takeover': if (this.isGuest) g.netTakeover(m.slot, m.name); break;
 
+      case 'kb':                                   // a blast threw me: I own my movement
+        if (this.isGuest && g.player && g.player.alive && m.rd === g.round) {
+          const p = g.player;
+          p.vel.x += m.v[0]; p.vel.y += m.v[1]; p.vel.z += m.v[2];
+          p.grounded = false;
+        }
+        break;
+      case 'ref':                                  // I got a kill with Executioner
+        if (this.isGuest && g.player) g.player.killRefund();
+        break;
+      case 'po':
+        if (this.isGuest) {
+          const rtt = Math.round(U.now() * 1000 - m.ts);
+          this.matchPing = this.matchPing ? Math.round(this.matchPing * .6 + rtt * .4) : rtt;
+        }
+        break;
+
       /* ---- guest -> host ---- */
-      case 'st': {
+      case 'pg':
         if (!this.isHost) break;
+        this.guestPings[from] = +m.ms || 0;
+        this.toOne(from, { k: 'po', ts: +m.ts || 0 });
+        break;
+      case 'st': {
+        if (!this.isHost || m.rd !== g.round) break;       // sent before the last respawn
         const f = g.fighterByNet(from);
+        if (![m.x, m.y, m.z, m.yw, m.pt, m.ts].every(Number.isFinite)) break;
         if (f && f.alive) {
-          f.pos.x = m.x; f.pos.y = m.y; f.pos.z = m.z;
-          f.yaw = m.yw; f.pitch = m.pt; f.clip = m.cl; f.reloading = !!m.rl;
+          const ts = m.ts / 1000;
+          f.clock.stamp(ts);
+          f.track.push(ts, m.x, m.y, m.z, m.yw, m.pt);
+          f.clip = m.cl | 0; f.reloading = !!m.rl;
           /* run the real shield lifecycle on my copy, cooldown included */
           if (m.gd && !f.shieldUp && U.now() >= f.shieldReady && !ST.stunned(f)) f.raiseShield();
           else if (!m.gd && f.shieldUp) f.dropShield(false);
-          f.netFresh = U.now();
         }
         break;
       }
       case 'ab': {
-        if (!this.isHost) break;
+        if (!this.isHost || m.rd !== g.round || g.phase !== 'fight') break;
         const f = g.fighterByNet(from);
-        if (f && f.alive && ABILITIES[m.i]) {
-          const slot = f.abilities.find(a => a.id === m.i);
-          if (slot) { ABILITIES[m.i].cast(g, f); slot.ready = U.now() + f.abilityCd(slot); }
+        const slot = f && f.alive && f.abilities.find(a => a.id === m.i);
+        if (!slot || slot.ready > U.now() + .5) break;     // half a second of slack for lag
+        slot.ready = U.now() + f.abilityCd(slot);
+        if (m.i === 'rail') break;                         // its hits arrive with the shot itself
+        if (Array.isArray(m.p) && [...m.p, m.yw, m.pt].every(Number.isFinite)) {
+          f.pos.x = m.p[0]; f.pos.y = m.p[1]; f.pos.z = m.p[2];
+          f.yaw = m.yw; f.pitch = m.pt;
+        }
+        slot.def.cast(g, f);
+        break;
+      }
+      case 'slam': {                               // they landed a Kinetic Leap
+        if (!this.isHost || m.rd !== g.round || g.phase !== 'fight') break;
+        const f = g.fighterByNet(from);
+        if (f && f.alive && f.slamArmed && Array.isArray(m.p) && m.p.every(Number.isFinite)) {
+          f.slam({ x: m.p[0], y: m.p[1], z: m.p[2] });
         }
         break;
       }
@@ -243,7 +412,7 @@ class Net {
         break;
       }
       case 'dead': {
-        if (!this.isHost) break;
+        if (!this.isHost || m.rd !== g.round) break;       // a fall from the round before
         const f = g.fighterByNet(from);
         if (f && f.alive) f.die(f.lastAttacker || null);
         break;
@@ -255,14 +424,16 @@ class Net {
         g.fx.tracer({ x: m.a[0], y: m.a[1], z: m.a[2] }, { x: m.b[0], y: m.b[1], z: m.b[2] },
                     shooter ? shooter.color : 0xfff0a0);
         g.sfx('shot', { pos: { x: m.a[0], y: m.a[1], z: m.a[2] } });
-        if (this.isHost && m.h) {
+        if (this.isHost && m.rd === g.round && g.phase === 'fight') {
           const src = g.fighterByNet(from);
-          for (const [slot, dmg, head] of m.h) {
+          if (src) src.cloakUntil = 0;                     // firing breaks cloak
+          for (const [slot, dmg] of Array.isArray(m.h) ? m.h : []) {
             const tgt = g.fighters[slot];
             if (!tgt || !tgt.alive || !src || g.sameTeam(tgt, src)) continue;
-            const capped = Math.min(dmg, 400);               // sanity clamp
+            if (!(dmg > 0)) continue;
             tgt.lastAttacker = src;
-            tgt.takeDamage(capped, src);
+            tgt.takeDamage(Math.min(dmg, 400), src);         // sanity clamp
+            g.applyElements(src, tgt);
           }
         }
         break;
@@ -273,8 +444,10 @@ class Net {
   /* ---------------- guest: apply authoritative state ---------------- */
   applySnapshot(s) {
     const g = this.g;
-    if (s.q <= (this.lastSeq || 0)) return;        // ignore out-of-order
+    if (s.q <= this.lastSeq) return;               // ignore out-of-order
     this.lastSeq = s.q;
+    const ts = s.ts / 1000;
+    this.clock.stamp(ts);
 
     if (g.phase !== s.ph) {
       const was = g.phase;
@@ -297,10 +470,15 @@ class Net {
       if (f.isPlayer) {
         /* my own body: the host owns my health, I own my position */
         const wasAlive = f.alive;
-        const before = f.hp + f.shield;
+        /* compare with what the host said last time, not with my own guess: a heal I
+           cast is only a prediction until it answers, and must not look like a hit */
+        const before = f.srvHp === undefined ? 0 : f.srvHp;
         f.hp = row[6]; f.shield = row[7];
+        f.srvHp = f.hp + f.shield;
+        f.slowUntil = U.now() + (row[25] || 0);
+        f.bloodStacks = row[26] || 0; f.bloodUntil = U.now() + 1;
         if (row[24] > 0 && !(f.st.blind > 0)) g.ui.blind(row[24]);
-        const lost = before - (f.hp + f.shield);
+        const lost = before - f.srvHp;
         if (lost > 0 && wasAlive) {              // the host says I got hit
           f.lastHurt = U.now();
           g.ui.hurt(lost / Math.max(1, f.maxHp));
@@ -309,8 +487,7 @@ class Net {
         if (wasAlive && !alive) g.netLocalDeath();
         if (!wasAlive && alive) { f.alive = true; }
       } else {
-        f.netTarget = { x: row[1], y: row[2], z: row[3], yaw: row[4], pitch: row[5] };
-        if (!f.netStarted) { f.pos.x = row[1]; f.pos.y = row[2]; f.pos.z = row[3]; f.netStarted = true; }
+        f.track.push(ts, row[1], row[2], row[3], row[4], row[5]);
         f.hp = row[6]; f.shield = row[7];
         f.clip = row[12]; f.reloading = !!row[13];
         const wasAlive = f.alive;
@@ -373,8 +550,12 @@ class Net {
     const g = this.g;
     const f = g.fighterByNet(netId);
     if (!f) return;
+    const at = f.track.last();
+    if (at) { f.pos.x = at.x; f.pos.y = at.y; f.pos.z = at.z; }
+    f.vel = { x: 0, y: 0, z: 0 };
     f.netId = null;
     f.remote = false;
+    delete this.guestPings[netId];
     f.name = (name || f.name) + ' (BOT)';
     f.ai = new BotBrain(f);
     this.awaitPicks.delete(netId);

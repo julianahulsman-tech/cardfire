@@ -17,6 +17,7 @@
   <div id="topbar">
     <div id="scoreboard"></div>
     <div id="roundlabel">ROUND 1</div>
+    <div id="netstat" class="hidden"></div>
   </div>
 
   <div id="killfeed"></div>
@@ -95,11 +96,11 @@
 
     <div class="playrow">
       <button id="playbtn">PLAY SOLO</button>
-      <button id="onlinebtn" class="alt">PLAY WITH FRIENDS</button>
+      <button id="onlinebtn" class="alt">PLAY ONLINE</button>
     </div>
     <div class="controls">
       <span><kbd>WASD</kbd> move</span><span><kbd>Space</kbd> jump</span><span><kbd>Shift</kbd> sprint</span>
-      <span><kbd>LMB</kbd> shoot</span><span><kbd>RMB</kbd> guard</span><span><kbd>R</kbd> reload</span>
+      <span><kbd>LMB</kbd> shoot</span><span><kbd>RMB</kbd> shield</span><span><kbd>R</kbd> reload</span>
       <span><kbd>Q</kbd><kbd>E</kbd><kbd>F</kbd> abilities</span><span><kbd>Esc</kbd> pause</span>
     </div>
   </div>
@@ -108,13 +109,18 @@
 <!-- ============ ONLINE LOBBY ============ -->
 <div id="lobby" class="screen hidden">
   <div class="menu-inner">
-    <h1 class="logo" style="font-size:clamp(30px,5vw,52px)">PLAY <span>WITH FRIENDS</span></h1>
+    <h1 class="logo" style="font-size:clamp(30px,5vw,52px)">PLAY <span>ONLINE</span></h1>
 
     <div id="lobby-connect">
-      <p class="tag" id="lobby-how">Host a game and share the code, or type a friend's code to join.</p>
+      <p class="tag" id="lobby-how">Fight whoever is around, or set up a private game for your friends.</p>
       <div class="joinrow">
         <label>Your name<input id="pname" maxlength="12" placeholder="PLAYER"></label>
         <label id="serverwrap" class="hidden">Server address<input id="pserver" placeholder="192.168.1.20:8080"></label>
+      </div>
+      <div class="quickbox">
+        <div class="lopts" id="quick-mode"></div>
+        <button id="quickbtn">QUICK MATCH</button>
+        <p class="fineprint" id="quick-stat"></p>
       </div>
       <div class="joinrow">
         <button id="hostbtn">HOST A GAME</button>
@@ -129,6 +135,11 @@
     <div id="lobby-room" class="hidden">
       <div id="roomcode">CODE <b>----</b></div>
       <p class="tag" id="roomhint">Share that code with your friends.</p>
+      <div id="count" class="hidden"></div>
+      <div id="invitebox">
+        <button id="invitebtn">COPY INVITE LINK</button>
+        <p class="fineprint" id="invitenote"></p>
+      </div>
       <div class="lobby-grid">
         <div class="cfg-block">
           <h3>Players <small class="hint" id="playercount"></small></h3>
@@ -192,6 +203,7 @@
 
 <script src="vendor/three.min.js"></script>
 <script src="js/util.js"></script>
+<script src="js/textures.js"></script>
 <script src="js/status.js"></script>
 <script src="js/cards.js"></script>
 <script src="js/maps.js"></script>

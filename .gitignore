@@ -16,3 +16,6 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# tunnel program fetched by server/online.js
+tools/

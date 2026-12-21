@@ -46,6 +46,8 @@ class Fighter {
     }
     this.netId = cfg.netId === undefined ? null : cfg.netId;
     this.remote = !!cfg.remote;
+    this.track = new Track();                    // where the network says they were
+    this.clock = new NetClock(1 / STATE_HZ);     // host: this guest's own clock
     this.ai = (this.isPlayer || this.remote) ? null : new BotBrain(this);
   }
 
@@ -115,6 +117,8 @@ class Fighter {
     this.recoilT = 0; this.bob = 0;
     this.killedBy = null;
     this.lastAttacker = null;
+    this.track.clear();
+    this.srvHp = undefined;
     for (const a of this.abilities) a.ready = 0;
     if (this.mesh) { this.mesh.visible = true; this.mesh.traverse(o => { if (o.material) o.material.opacity = 1; }); }
     if (this.plate) this.plate.sprite.visible = true;
@@ -143,7 +147,7 @@ class Fighter {
     if (a.ready > t) return false;
     if (a.def.cast(this.g, this)) {
       a.ready = t + this.abilityCd(a);
-      if (this.isPlayer && this.g.net.isGuest) this.g.net.toHost({ k: 'ab', i: a.id });
+      if (this.isPlayer && this.g.net.isGuest) this.g.net.sendAbility(a.id);
       return true;
     }
     return false;
@@ -226,13 +230,19 @@ class Fighter {
     this.g.fx.death(this);
     if (from && from !== this && from.s) {
       from.kills++;
-      if (from.s.killRefund) { from.clip = from.magSize(); from.reloading = false;
-                               from.refundCooldowns(from.s.killRefund); }
+      from.killRefund();
+      if (from.remote && from.netId && this.g.auth) this.g.net.toOne(from.netId, { k: 'ref' });
       this.g.feed(`${from.name} \u2192 ${this.name}`, from.color);
     } else {
       this.g.feed(`${this.name} was eliminated`, 0x8b95ad);
     }
     this.g.onDeath(this);
+  }
+
+  killRefund() {
+    if (!this.s.killRefund) return;
+    this.clip = this.magSize(); this.reloading = false;
+    this.refundCooldowns(this.s.killRefund);
   }
 
   startReload() {
@@ -283,32 +293,33 @@ class Fighter {
   }
 
   /* ---------------- per-frame ---------------- */
-  update(dt, input) {
-    this.input = input;
+  /* timers and regeneration — the host runs these for remote players too */
+  passives(dt) {
     const t = U.now();
-    if (!this.alive) return;
-
     if (this.iframes > 0) this.iframes -= dt;
-    ST.tick(this.g, this, dt);
-    if (ST.stunned(this)) {
-      input = { fwd: 0, back: 0, left: 0, right: 0, jump: 0, sprint: 0, fire: 0, reload: 0, ability: -1, guard: 0 };
-      this.input = input;
-    }
-    this.updateShield(dt, input);
     if (this.s.bloodlust && this.bloodUntil < t) this.bloodStacks = 0;
     if (this.tempShieldUntil && this.tempShieldUntil < t) {
       this.shield = Math.min(this.shield, this.maxShield);
       this.tempShieldUntil = 0;
     }
-
-    /* health / shield regen */
     if (t - this.lastHurt > 3 && this.s.regen > 0 && this.hp < this.maxHp) {
       this.hp = Math.min(this.maxHp, this.hp + this.s.regen * dt);
     }
     if (t - this.lastHurt > this.s.shDelay && this.shield < this.maxShield) {
       this.shield = Math.min(this.maxShield, this.shield + 22 * this.s.shRegenMul * dt);
     }
+  }
+  update(dt, input) {
+    this.input = input;
+    if (!this.alive) return;
 
+    this.passives(dt);
+    ST.tick(this.g, this, dt);
+    if (ST.stunned(this)) {
+      input = { fwd: 0, back: 0, left: 0, right: 0, jump: 0, sprint: 0, fire: 0, reload: 0, ability: -1, guard: 0 };
+      this.input = input;
+    }
+    this.updateShield(dt, input);
     /* weapon */
     if (this.reloading) {
       this.reloadT -= dt;
@@ -398,13 +409,18 @@ class Fighter {
     if (this.grounded) {
       this.jumpsLeft = 1 + this.s.extraJumps;
       if (this.slamArmed) {
-        this.slamArmed = false;
-        this.g.explode({ x: this.pos.x, y: this.pos.y + .3, z: this.pos.z }, 7, 45, this,
-                       { knock: 16, color: 0xffc94d, self: false });
-        this.g.sfx('nova');
+        if (this.isPlayer && this.g.net.isGuest) this.g.net.sendSlam();
+        this.slam(this.pos);
       }
     }
     this.bob += this.horizSpeed() * dt * 1.7;
+  }
+
+  slam(at) {
+    this.slamArmed = false;
+    this.g.explode({ x: at.x, y: at.y + .3, z: at.z }, 7, 45, this,
+                   { knock: 16, color: 0xffc94d, self: false });
+    this.g.sfx('nova');
   }
 
   moveDirRaw(m) {
@@ -420,6 +436,7 @@ class Fighter {
   /* remote players: the host still ticks their burn and guard */
   remoteUpdate(dt) {
     if (!this.alive) return;
+    if (this.g.auth) this.passives(dt);
     ST.tick(this.g, this, dt);
     if (this.shieldUp) {
       this.shieldT -= dt;

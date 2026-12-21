@@ -5,7 +5,8 @@
   "description": "3D card-draft arena shooter — solo vs bots or up to 4 players online",
   "scripts": {
     "start": "node server/server.js",
-    "serve": "node server/server.js"
+    "serve": "node server/server.js",
+    "online": "node server/online.js"
   },
   "engines": { "node": ">=18" }
 }
